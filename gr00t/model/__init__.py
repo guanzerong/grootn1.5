@@ -14,4 +14,10 @@
 # limitations under the License.
 
 from .gr00t_n1 import GR00T_N1_5
-from .policy import Gr00tPolicy
+
+try:
+    from .policy import Gr00tPolicy
+except ModuleNotFoundError:
+    # Some lightweight inference integrations import the core model without
+    # optional transform dependencies such as pytorch3d.
+    Gr00tPolicy = None

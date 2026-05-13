@@ -120,5 +120,9 @@ playground/
 
 # Data
 demo_data/gr00t-gr1-apple-to-shelf/
+demo_data/record_p3_cups/
+demo_data/record_p3_cups_gr00t/
 tmp/
 output/
+outputs/
+logs/

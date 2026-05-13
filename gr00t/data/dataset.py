@@ -25,6 +25,7 @@ See `scripts/load_dataset.py` for examples on how to use these datasets.
 """
 
 import hashlib
+import io
 import json
 from collections import defaultdict
 from pathlib import Path
@@ -32,6 +33,7 @@ from typing import Sequence
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 from pydantic import BaseModel, Field, ValidationError
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -76,8 +78,16 @@ def calculate_dataset_statistics(parquet_paths: list[Path]) -> dict:
         print(f"Computing statistics for {le_modality}...")
         # check if the data is the modality is actually a list of numbers
         # skip if it is a string
-        if isinstance(all_low_dim_data[le_modality].iloc[0], str):
+        first_value = all_low_dim_data[le_modality].iloc[0]
+        if isinstance(first_value, str):
             print(f"Skipping {le_modality} because it is a string")
+            continue
+        if isinstance(first_value, dict):
+            print(f"Skipping {le_modality} because it is a dict-like image payload")
+            continue
+        first_array = np.asarray(first_value)
+        if first_array.ndim > 1:
+            print(f"Skipping {le_modality} because it is not low-dimensional data: {first_array.shape}")
             continue
 
         np_data = np.vstack(
@@ -92,6 +102,12 @@ def calculate_dataset_statistics(parquet_paths: list[Path]) -> dict:
             "q99": np.quantile(np_data, 0.99, axis=0).tolist(),
         }
     return dataset_statistics
+
+
+def _decode_lerobot_image_payload(payload) -> np.ndarray:
+    if isinstance(payload, dict) and "bytes" in payload:
+        return np.asarray(Image.open(io.BytesIO(payload["bytes"])).convert("RGB"))
+    return np.asarray(payload)
 
 
 class ModalityConfig(BaseModel):
@@ -347,9 +363,13 @@ class LeRobotSingleDataset(Dataset):
                 channels = le_video_meta["shape"][le_video_meta["names"].index("channel")]
                 fps = le_video_meta["video_info"]["video.fps"]
             except (ValueError, KeyError):
-                # channels = le_video_meta["shape"][le_video_meta["names"].index("channels")]
-                channels = le_video_meta["info"]["video.channels"]
-                fps = le_video_meta["info"]["video.fps"]
+                if le_video_meta.get("dtype") == "image":
+                    channels = le_video_meta["shape"][le_video_meta["names"].index("channel")]
+                    fps = le_info["fps"]
+                else:
+                    # channels = le_video_meta["shape"][le_video_meta["names"].index("channels")]
+                    channels = le_video_meta["info"]["video.channels"]
+                    fps = le_video_meta["info"]["video.fps"]
             simplified_modality_meta["video"][new_key] = {
                 "resolution": [width, height],
                 "channels": channels,
@@ -694,6 +714,19 @@ class LeRobotSingleDataset(Dataset):
         assert key.startswith("video."), f"Video key must start with 'video.', got {key}"
         # Get the sub-key
         key = key.replace("video.", "")
+        original_key = self.lerobot_modality_meta.video[key].original_key
+        if original_key is None:
+            original_key = key
+        feature_meta = self.lerobot_info_meta["features"][original_key]
+        if feature_meta.get("dtype") == "image":
+            assert self.curr_traj_data is not None, f"No data found for {trajectory_id=}"
+            assert original_key in self.curr_traj_data.columns, (
+                f"No image column {original_key} found in {trajectory_id=}"
+            )
+            image_array: np.ndarray = np.stack(
+                [_decode_lerobot_image_payload(x) for x in self.curr_traj_data[original_key]]
+            )
+            return image_array[step_indices]
         video_path = self.get_video_path(trajectory_id, key)
         # Get the action/state timestamps for each frame in the video
         assert self.curr_traj_data is not None, f"No data found for {trajectory_id=}"
