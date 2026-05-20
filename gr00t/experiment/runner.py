@@ -92,7 +92,7 @@ class TrainRunner:
 
         # Set up reporting
         report_to = training_args.report_to
-        if report_to == "wandb":
+        if report_to == "wandb" or report_to == ["wandb"]:
             # Set the environment variables for wandb
             if "WANDB_PROJECT" not in os.environ:
                 os.environ["WANDB_PROJECT"] = "gr00t-training"

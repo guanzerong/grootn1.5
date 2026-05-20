@@ -1,12 +1,20 @@
 import json
+import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pandas as pd
 
 
-SOURCE_ROOT = Path("demo_data/record_p3_cups")
-TARGET_ROOT = Path("demo_data/record_p3_cups_gr00t")
+SOURCE_ROOT = Path(os.environ.get("SOURCE_ROOT", "demo_data/record_p3_cups"))
+TARGET_ROOT = Path(os.environ.get("TARGET_ROOT", "demo_data/record_p3_cups_gr00t"))
+SPLIT_VIDEOS = os.environ.get("SPLIT_VIDEOS", "0") == "1"
+OVERWRITE_VIDEOS = os.environ.get("OVERWRITE_VIDEOS", "0") == "1"
+VIDEO_CODEC = os.environ.get("VIDEO_CODEC", "libx264")
+VIDEO_PRESET = os.environ.get("VIDEO_PRESET", "veryfast")
+VIDEO_CRF = os.environ.get("VIDEO_CRF", "23")
+FFMPEG_THREADS = os.environ.get("FFMPEG_THREADS", "2")
 
 
 def rel_symlink_or_copy(source: Path, target: Path) -> None:
@@ -17,6 +25,55 @@ def rel_symlink_or_copy(source: Path, target: Path) -> None:
         target.symlink_to(source.resolve())
     except OSError:
         shutil.copy2(source, target)
+
+
+def split_episode_video(source: Path, target: Path, start: float, end: float) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists() and target.stat().st_size > 0 and not OVERWRITE_VIDEOS:
+        return
+
+    tmp = target.with_name(target.stem + ".tmp" + target.suffix)
+    if tmp.exists():
+        tmp.unlink()
+
+    duration = max(end - start, 0.0)
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-ss",
+        f"{start:.9f}",
+        "-i",
+        source.as_posix(),
+        "-t",
+        f"{duration:.9f}",
+        "-map",
+        "0:v:0",
+        "-vf",
+        "fps=30",
+        "-c:v",
+        VIDEO_CODEC,
+        "-preset",
+        VIDEO_PRESET,
+        "-crf",
+        VIDEO_CRF,
+        "-pix_fmt",
+        "yuv420p",
+        "-g",
+        "30",
+        "-sc_threshold",
+        "0",
+        "-threads",
+        FFMPEG_THREADS,
+        "-an",
+        "-movflags",
+        "+faststart",
+        tmp.as_posix(),
+    ]
+    subprocess.run(cmd, check=True)
+    tmp.replace(target)
 
 
 def main() -> None:
@@ -57,8 +114,11 @@ def main() -> None:
         start = int(ep["dataset_from_index"])
         end = int(ep["dataset_to_index"])
         ep_data = data.iloc[start:end].copy()
-        global_time = float(ep["videos/observation.images.wrist/from_timestamp"])
-        ep_data["timestamp"] = ep_data["timestamp"].astype("float64") + global_time
+        if SPLIT_VIDEOS:
+            ep_data["timestamp"] = ep_data["timestamp"].astype("float64")
+        else:
+            global_time = float(ep["videos/observation.images.wrist/from_timestamp"])
+            ep_data["timestamp"] = ep_data["timestamp"].astype("float64") + global_time
         ep_data["episode_index"] = episode_index
         ep_data["index"] = range(len(ep_data))
         ep_data["next.reward"] = 0.0
@@ -73,8 +133,15 @@ def main() -> None:
             / f"videos/observation.images.{video_key}/chunk-000/file-000.mp4"
         )
         dst_dir = TARGET_ROOT / f"videos/chunk-000/observation.images.{video_key}"
-        for episode_index in episodes["episode_index"].astype(int):
-            rel_symlink_or_copy(src, dst_dir / f"episode_{episode_index:06d}.mp4")
+        for _, ep in episodes.iterrows():
+            episode_index = int(ep["episode_index"])
+            dst = dst_dir / f"episode_{episode_index:06d}.mp4"
+            if SPLIT_VIDEOS:
+                start = float(ep[f"videos/observation.images.{video_key}/from_timestamp"])
+                end = float(ep[f"videos/observation.images.{video_key}/to_timestamp"])
+                split_episode_video(src, dst, start, end)
+            else:
+                rel_symlink_or_copy(src, dst)
 
     info_out = dict(info)
     info_out["codebase_version"] = "v2.0"

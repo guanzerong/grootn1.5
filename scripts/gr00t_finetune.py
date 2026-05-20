@@ -16,12 +16,14 @@
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Literal
 
 import torch
 import tyro
+from transformers import TrainerCallback
 from transformers import TrainingArguments
 
 from gr00t.data.dataset import LeRobotMixtureDataset, LeRobotSingleDataset
@@ -66,6 +68,12 @@ class ArgsConfig:
     save_steps: int = 1000
     """Number of steps between saving checkpoints."""
 
+    save_start_steps: int = 0
+    """Do not save step checkpoints before this global step."""
+
+    save_total_limit: int | None = 5
+    """Maximum number of checkpoints to keep. Use -1 to keep all checkpoints."""
+
     # Model parameters
     base_model_path: str = "nvidia/GR00T-N1.5-3B"
     """Path or HuggingFace model ID for the base model."""
@@ -107,13 +115,13 @@ class ArgsConfig:
     lora_full_model: bool = False
     """Whether to use the full model for LORA. If False, only the action head will be trained."""
 
-    dataloader_num_workers: int = 12
+    dataloader_num_workers: int = 4
     """Number of workers for data loading per GPU."""
 
     gradient_accumulation_steps: int = 1
     """Gradient accumulation steps for training."""
 
-    dataloader_prefetch_factor: int = 4
+    dataloader_prefetch_factor: int = 2
     """Prefetch factor for data loading."""
 
     report_to: Literal["wandb", "tensorboard", "azure_ml"] = "wandb"
@@ -342,6 +350,14 @@ def main(config: ArgsConfig):
             action_head_only=not config.lora_full_model,
         )
 
+    dataloader_kwargs = {
+        "dataloader_num_workers": config.dataloader_num_workers,
+        "dataloader_pin_memory": False,
+        "dataloader_persistent_workers": config.dataloader_num_workers > 0,
+    }
+    if config.dataloader_num_workers > 0:
+        dataloader_kwargs["dataloader_prefetch_factor"] = config.dataloader_prefetch_factor
+
     # 2.1 modify training args
     training_args = TrainingArguments(
         output_dir=config.output_dir,
@@ -353,10 +369,7 @@ def main(config: ArgsConfig):
         tf32=True,
         per_device_train_batch_size=config.batch_size,
         gradient_accumulation_steps=config.gradient_accumulation_steps,
-        dataloader_num_workers=config.dataloader_num_workers,
-        dataloader_pin_memory=False,
-        dataloader_prefetch_factor=config.dataloader_prefetch_factor,
-        dataloader_persistent_workers=config.dataloader_num_workers > 0,
+        **dataloader_kwargs,
         optim="adamw_torch",
         adam_beta1=0.95,
         adam_beta2=0.999,
@@ -371,7 +384,7 @@ def main(config: ArgsConfig):
         save_strategy="steps",
         save_steps=config.save_steps,
         # evaluation_strategy="no",
-        save_total_limit=5,
+        save_total_limit=None if config.save_total_limit == -1 else config.save_total_limit,
         report_to=config.report_to,
         seed=42,
         do_eval=False,
@@ -380,6 +393,71 @@ def main(config: ArgsConfig):
         torch_compile_mode=None,
     )
 
+    if config.save_start_steps > 0:
+
+        class DelayedSaveCallback(TrainerCallback):
+            def on_step_end(self, args, state, control, **kwargs):
+                if state.global_step < config.save_start_steps:
+                    control.should_save = False
+                return control
+
+    class WandbEtaCallback(TrainerCallback):
+        def __init__(self):
+            self.start_time = None
+            self.last_time = None
+            self.last_step = 0
+
+        def on_train_begin(self, args, state, control, **kwargs):
+            now = time.time()
+            self.start_time = now
+            self.last_time = now
+            self.last_step = state.global_step
+
+        def on_log(self, args, state, control, logs=None, **kwargs):
+            if (
+                "wandb" not in args.report_to
+                or self.start_time is None
+                or not state.is_world_process_zero
+            ):
+                return control
+
+            now = time.time()
+            elapsed = now - self.start_time
+            steps_done = max(state.global_step, 1)
+            total_steps = max(state.max_steps, steps_done)
+            avg_steps_per_second = steps_done / max(elapsed, 1e-6)
+            eta_seconds = max(total_steps - state.global_step, 0) / max(
+                avg_steps_per_second, 1e-12
+            )
+
+            recent_steps = state.global_step - self.last_step
+            recent_elapsed = now - self.last_time
+            recent_steps_per_second = (
+                recent_steps / recent_elapsed if recent_steps > 0 and recent_elapsed > 0 else 0.0
+            )
+            self.last_time = now
+            self.last_step = state.global_step
+
+            try:
+                import wandb
+
+                if wandb.run is not None:
+                    wandb.log(
+                        {
+                            "progress/progress_percent": 100.0
+                            * state.global_step
+                            / total_steps,
+                            "progress/eta_hours": eta_seconds / 3600,
+                            "progress/elapsed_hours": elapsed / 3600,
+                            "progress/avg_steps_per_second": avg_steps_per_second,
+                            "progress/recent_steps_per_second": recent_steps_per_second,
+                        },
+                        step=state.global_step,
+                    )
+            except Exception as exc:
+                print(f"W&B ETA logging skipped: {exc}", flush=True)
+            return control
+
     # 2.2 run experiment
     experiment = TrainRunner(
         train_dataset=train_dataset,
@@ -387,6 +465,10 @@ def main(config: ArgsConfig):
         training_args=training_args,
         resume_from_checkpoint=config.resume,
     )
+    if config.save_start_steps > 0:
+        experiment.trainer.add_callback(DelayedSaveCallback())
+    if config.report_to == "wandb":
+        experiment.trainer.add_callback(WandbEtaCallback())
 
     # 2.3 run experiment
     experiment.train()
